@@ -96,6 +96,10 @@ type WorkflowEventPayload = {
   message?: string
   stepNumber?: number
   currentStep?: string
+  currentData?: unknown
+  currentStepData?: unknown
+  data?: unknown
+  chunk?: unknown
   error?: string
 }
 
@@ -111,6 +115,8 @@ type BusinessErrorPayload = {
 type WorkflowTimelineStep = {
   stepNumber: number
   title: string
+  currentData?: string
+  expanded?: boolean
 }
 
 type WorkflowTimeline = {
@@ -125,11 +131,14 @@ type WorkflowTimeline = {
 type ChatMessage = {
   role: 'user' | 'assistant'
   content: string
+  historyId?: string
   createTime?: string
   html?: string
   workflow?: WorkflowTimeline
   workflowEvents?: WorkflowSseEvent[]
   workflowGroupKey?: string
+  generationDurationMs?: number
+  generationStartedAt?: number
 }
 
 // 对话相关
@@ -142,7 +151,7 @@ const isHistoryLoading = ref(false)
 const hasMoreHistory = ref(false)
 const historyTotal = ref(0)
 const historyLoaded = ref(false)
-const historyCursor = ref<string>()
+const historyCursor = ref<{ createTime: string; id: string }>()
 const currentStreamingMessage = ref('')
 const currentWorkflowTimeline = ref<WorkflowTimeline>()
 let streamingDraft = ''
@@ -150,6 +159,8 @@ let streamingWorkflowEvents: WorkflowSseEvent[] = []
 let streamingFlushTimer: number | undefined
 let streamingPaintPending = false
 const currentStreamRequestId = ref('')
+const generationClock = ref(Date.now())
+let generationTimer: number | undefined
 let currentStreamAbortController: AbortController | undefined
 let currentStreamStopRequested = false
 let isPageUnmounting = false
@@ -205,6 +216,15 @@ const createWorkflowTimeline = (): WorkflowTimeline => ({
   steps: [],
 })
 
+const stringifyWorkflowStepData = (value: unknown) => {
+  if (value === undefined || value === null || value === '') return undefined
+  return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+}
+
+const toggleWorkflowStep = (step: WorkflowTimelineStep) => {
+  step.expanded = !step.expanded
+}
+
 const parseWorkflowSseEvent = (
   eventName: string | undefined,
   rawData: string,
@@ -239,12 +259,16 @@ const applyWorkflowEvent = (timeline: WorkflowTimeline, workflowEvent: WorkflowS
   if (eventName === 'step_completed') {
     const stepNumber = Number(data.stepNumber || timeline.steps.length + 1)
     const title = data.currentStep || `第 ${stepNumber} 步`
+    const currentData = stringifyWorkflowStepData(
+      data.currentData ?? data.currentStepData ?? data.data ?? data.chunk,
+    )
     const existingStep = timeline.steps.find((step) => step.stepNumber === stepNumber)
     if (existingStep) {
       existingStep.title = title
+      existingStep.currentData = currentData
       return
     }
-    timeline.steps.push({ stepNumber, title })
+    timeline.steps.push({ stepNumber, title, currentData })
     timeline.steps.sort((left, right) => left.stepNumber - right.stepNumber)
     return
   }
@@ -357,6 +381,7 @@ const toChatMessage = (history: API.ChatHistory): ChatMessage => {
     return {
       role,
       content,
+      historyId: history.id,
       createTime: history.createTime,
       workflow: buildWorkflowTimeline(workflowEvents),
       workflowEvents,
@@ -367,14 +392,55 @@ const toChatMessage = (history: API.ChatHistory): ChatMessage => {
   return {
     role,
     content,
+    historyId: history.id,
     createTime: history.createTime,
+    generationDurationMs: role === 'user' && history.generationDurationMs != null
+      ? Number(history.generationDurationMs)
+      : undefined,
     html: role === 'assistant' ? renderMarkdown(content) : undefined,
   }
 }
 
+const formatGenerationDuration = (durationMs: number) => {
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000))
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  return minutes > 0 ? `${minutes}分${seconds}秒` : `${seconds}秒`
+}
+
+const getMessageGenerationDuration = (chatMessage: ChatMessage) => {
+  if (chatMessage.generationDurationMs != null) {
+    return chatMessage.generationDurationMs
+  }
+  if (chatMessage.generationStartedAt != null) {
+    return Math.max(0, generationClock.value - chatMessage.generationStartedAt)
+  }
+  return 0
+}
+
+const stopGenerationClock = () => {
+  if (generationTimer !== undefined) {
+    window.clearInterval(generationTimer)
+    generationTimer = undefined
+  }
+}
+
+const startGenerationClock = (startedAt = Date.now()) => {
+  stopGenerationClock()
+  generationClock.value = Date.now()
+  generationTimer = window.setInterval(() => {
+    generationClock.value = Date.now()
+  }, 1000)
+  return startedAt
+}
+
 const sortHistoriesAsc = (records: API.ChatHistory[]) => {
   return [...records].sort((left, right) => {
-    return new Date(left.createTime || '').getTime() - new Date(right.createTime || '').getTime()
+    const timeDifference = new Date(left.createTime || '').getTime() - new Date(right.createTime || '').getTime()
+    if (timeDifference !== 0) return timeDifference
+    const leftId = BigInt(left.id || '0')
+    const rightId = BigInt(right.id || '0')
+    return leftId < rightId ? -1 : leftId > rightId ? 1 : 0
   })
 }
 
@@ -408,10 +474,6 @@ const compactWorkflowMessages = (chatMessages: ChatMessage[]) => {
   }, [])
 }
 
-const refreshHistoryCursor = () => {
-  historyCursor.value = messages.value.find((item) => item.createTime)?.createTime
-}
-
 const refreshHasMoreHistory = (recordsLength: number) => {
   if (historyTotal.value > 0) {
     hasMoreHistory.value = messages.value.length < historyTotal.value
@@ -427,7 +489,8 @@ const listCurrentAppHistory = (loadMore: boolean) => {
       pageSize: 10,
     }
     if (loadMore && historyCursor.value) {
-      body.lastCreateTime = historyCursor.value
+      body.lastCreateTime = historyCursor.value.createTime
+      body.lastId = historyCursor.value.id
     }
     return listChatHistoryByPage(body)
   }
@@ -437,7 +500,8 @@ const listCurrentAppHistory = (loadMore: boolean) => {
     pageSize: 10,
   }
   if (loadMore && historyCursor.value) {
-    params.lastCreateTime = historyCursor.value
+    params.lastCreateTime = historyCursor.value.createTime
+    params.lastId = historyCursor.value.id
   }
   return listAppChatHistoryByPage(params)
 }
@@ -943,11 +1007,14 @@ const loadHistory = async (loadMore = false) => {
     if (res.data.code === 0 && res.data.data) {
       historyTotal.value = res.data.data.totalRow ?? 0
       const records = sortHistoriesAsc(res.data.data.records ?? [])
+      const oldestRecord = records[0]
+      if (oldestRecord?.createTime && oldestRecord.id) {
+        historyCursor.value = { createTime: oldestRecord.createTime, id: oldestRecord.id }
+      }
       const historyMessages = compactWorkflowMessages(records.map(toChatMessage))
       messages.value = compactWorkflowMessages(
         loadMore ? [...historyMessages, ...messages.value] : historyMessages,
       )
-      refreshHistoryCursor()
       refreshHasMoreHistory(records.length)
       historyLoaded.value = true
       await nextTick()
@@ -991,6 +1058,12 @@ const fetchAppInfo = async () => {
 
     const activeRequestId = getStoredGenerationRequestId()
     if (activeRequestId) {
+      const latestUserMessage = [...messages.value].reverse().find((item) => item.role === 'user')
+      if (latestUserMessage?.historyId) {
+        messages.value = messages.value.filter(
+          (item) => item.workflowGroupKey !== latestUserMessage.historyId,
+        )
+      }
       await resumeGenerationTask(activeRequestId)
       return
     }
@@ -1321,6 +1394,7 @@ const runGenerationStream = async (requestId: string) => {
       if (currentStreamRequestId.value === requestId) {
         currentStreamRequestId.value = ''
       }
+      stopGenerationClock()
       currentStreamStopRequested = false
       if (previewRefreshTask) {
         refreshPreviewInBackground(previewRefreshTask)
@@ -1334,11 +1408,19 @@ const resumeGenerationTask = async (requestId: string) => {
     return false
   }
 
+  // The in-memory timeline was lost on navigation, so replay events from the beginning.
+  localStorage.setItem(getGenerationCursorStorageKey(), '0')
   isLoading.value = true
   isStreaming.value = true
   isStopping.value = false
   currentStreamStopRequested = false
   currentStreamRequestId.value = requestId
+  const latestUserMessage = [...messages.value].reverse().find((item) => item.role === 'user')
+  if (latestUserMessage) {
+    latestUserMessage.generationStartedAt = startGenerationClock(
+      latestUserMessage.createTime ? new Date(latestUserMessage.createTime).getTime() : Date.now(),
+    )
+  }
   resetStreamingContent()
   void runGenerationStream(requestId)
   return true
@@ -1353,7 +1435,13 @@ const sendMessage = async (content: string) => {
   if (!content.trim() || isLoading.value) return
   const requestContent = buildPromptWithSelectedElement(content)
 
-  messages.value.push({ role: 'user', content: requestContent, createTime: new Date().toISOString() })
+  const generationStartedAt = startGenerationClock()
+  messages.value.push({
+    role: 'user',
+    content: requestContent,
+    createTime: new Date(generationStartedAt).toISOString(),
+    generationStartedAt,
+  })
   userInput.value = ''
   exitVisualEditMode()
 
@@ -1380,6 +1468,7 @@ const sendMessage = async (content: string) => {
     currentStreamRequestId.value = requestId
     void runGenerationStream(requestId)
   } catch (error) {
+    stopGenerationClock()
     isLoading.value = false
     isStreaming.value = false
     currentStreamRequestId.value = ''
@@ -1543,6 +1632,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   isPageUnmounting = true
+  stopGenerationClock()
   currentStreamAbortController?.abort()
   previewRefreshSeq += 1
   window.removeEventListener('message', handleVisualEditorMessage)
@@ -1687,6 +1777,20 @@ watch(previewStatus, (status) => {
                     <div class="workflow-step-body">
                       <span class="workflow-step-number">第 {{ step.stepNumber }} 步</span>
                       <span class="workflow-step-title">{{ step.title }}</span>
+                      <button
+                        v-if="step.currentData"
+                        class="workflow-step-toggle"
+                        type="button"
+                        :aria-expanded="Boolean(step.expanded)"
+                        @click.stop="toggleWorkflowStep(step)"
+                      >
+                        {{ step.expanded ? '收起' : '展开' }}
+                      </button>
+                      <div
+                        v-if="step.currentData && step.expanded"
+                        class="workflow-step-data markdown-body"
+                        v-html="renderMarkdown(step.currentData)"
+                      />
                     </div>
                   </div>
                 </div>
@@ -1700,6 +1804,12 @@ watch(previewStatus, (status) => {
                 v-html="msg.html || renderMarkdown(msg.content)"
               />
               <div v-else class="message-text">{{ msg.content }}</div>
+              <div
+                v-if="msg.role === 'user' && (msg.generationDurationMs != null || msg.generationStartedAt)"
+                class="generation-duration"
+              >
+                生成用时：{{ formatGenerationDuration(getMessageGenerationDuration(msg)) }}
+              </div>
               <div v-if="msg.createTime" class="message-time">
                 {{ formatMessageTime(msg.createTime) }}
               </div>
@@ -1745,6 +1855,20 @@ watch(previewStatus, (status) => {
                     <div class="workflow-step-body">
                       <span class="workflow-step-number">第 {{ step.stepNumber }} 步</span>
                       <span class="workflow-step-title">{{ step.title }}</span>
+                      <button
+                        v-if="step.currentData"
+                        class="workflow-step-toggle"
+                        type="button"
+                        :aria-expanded="Boolean(step.expanded)"
+                        @click.stop="toggleWorkflowStep(step)"
+                      >
+                        {{ step.expanded ? '收起' : '展开' }}
+                      </button>
+                      <div
+                        v-if="step.currentData && step.expanded"
+                        class="workflow-step-data markdown-body"
+                        v-html="renderMarkdown(step.currentData)"
+                      />
                     </div>
                   </div>
                   <div v-if="currentWorkflowTimeline.status === 'running'" class="workflow-step running">
@@ -2076,6 +2200,13 @@ watch(previewStatus, (status) => {
   text-align: left;
 }
 
+.generation-duration {
+  margin-top: 6px;
+  color: #dedaf8;
+  font-size: 12px;
+  text-align: right;
+}
+
 .message.user .message-time {
   color: rgba(255, 255, 255, 0.72);
   text-align: right;
@@ -2181,6 +2312,26 @@ watch(previewStatus, (status) => {
   font-weight: 500;
   line-height: 1.55;
   overflow-wrap: anywhere;
+}
+
+.workflow-step-toggle {
+  padding: 0;
+  color: #1677ff;
+  font-size: 12px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.workflow-step-data {
+  flex: 0 0 100%;
+  max-height: 420px;
+  margin-top: 4px;
+  padding: 12px;
+  overflow: auto;
+  background: #f8fafc;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
 }
 
 .workflow-error {

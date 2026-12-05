@@ -152,6 +152,7 @@ declare namespace API {
     updateTime?: string;
     isDelete?: number;
     parentId?: string;
+    generationDurationMs?: number | string;
   };
 
   type ChatHistoryOriginal = {
@@ -176,6 +177,7 @@ declare namespace API {
     messageType?: string;
     message?: string;
     lastCreateTime?: string;
+    lastId?: string;
   };
 
   type chatToGenCodeParams = {
@@ -215,6 +217,7 @@ declare namespace API {
   type listAppChatHistoryByPageParams = {
     appId: string;
     lastCreateTime?: string;
+    lastId?: string;
     pageSize?: number;
   };
 
