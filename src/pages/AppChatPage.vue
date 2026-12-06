@@ -762,6 +762,10 @@ type LoadPreviewOptions = {
   showLoading?: boolean
 }
 
+const VUE_PREVIEW_MAX_ATTEMPTS = 120
+const VUE_BUILD_STATUS_MAX_ATTEMPTS = 150
+const VUE_BUILD_STATUS_POLL_INTERVAL_MS = 2000
+
 let previewLoadSeq = 0
 
 const hashPreviewContent = (content: string) => {
@@ -872,7 +876,7 @@ const loadGeneratedPreview = async (options: boolean | LoadPreviewOptions = {}) 
   if (shouldShowLoading) {
     previewStatus.value = 'loading'
   }
-  const maxAttempts = isVueProjectPreview() ? 45 : 10
+  const maxAttempts = isVueProjectPreview() ? VUE_PREVIEW_MAX_ATTEMPTS : 10
 
   for (let index = 0; index < maxAttempts; index += 1) {
     if (loadSeq !== previewLoadSeq) {
@@ -1087,7 +1091,10 @@ const refreshAppInfoForPreview = async (options: boolean | LoadPreviewOptions = 
     previewStatus.value = 'loading'
   }
 
-  for (let index = 0; index < 45; index += 1) {
+  const maxAttempts = isVueProjectPreview() ? VUE_BUILD_STATUS_MAX_ATTEMPTS : 45
+  const pollInterval = isVueProjectPreview() ? VUE_BUILD_STATUS_POLL_INTERVAL_MS : 1000
+
+  for (let index = 0; index < maxAttempts; index += 1) {
     if (refreshSeq !== previewRefreshSeq) {
       return false
     }
@@ -1099,7 +1106,7 @@ const refreshAppInfoForPreview = async (options: boolean | LoadPreviewOptions = 
         return loadGeneratedPreview(loadPreviewOptions)
       }
     }
-    await sleep(1000)
+    await sleep(pollInterval)
   }
 
   if (shouldShowLoading) {
